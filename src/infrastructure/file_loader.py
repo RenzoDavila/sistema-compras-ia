@@ -22,7 +22,7 @@ class FileLoader:
                     name=row["producto"].strip(),
                     specification=row["especificacion"].strip(),
                     quantity=int(row["cantidad"]),
-                    base_unit=row["unidad_base"].strip(),
+                    base_unit=row["unidad"].strip(),
                 )
                 for row in csv.DictReader(handle)
             ]
@@ -30,17 +30,18 @@ class FileLoader:
     def load_suppliers(self) -> dict[str, Supplier]:
         path = self.data_dir / "proveedores.csv"
         with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            return {
-                row["codigo"].strip(): Supplier(
-                    code=row["codigo"].strip(),
+            suppliers: dict[str, Supplier] = {}
+            for row in csv.DictReader(handle):
+                supplier_id = row["id"].strip()
+                suppliers[supplier_id] = Supplier(
+                    code=supplier_id,
                     business_name=row["razon_social"].strip(),
                     contact=row["contacto"].strip(),
                     email=row["correo"].strip(),
                     delivery_time=row["plazo_entrega"].strip(),
                     payment_terms=row["forma_pago"].strip(),
                 )
-                for row in csv.DictReader(handle)
-            }
+            return suppliers
 
     def read_quote(self, filename: str) -> str:
         path = self.data_dir / filename

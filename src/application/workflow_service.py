@@ -1,8 +1,19 @@
 """Orquestador del flujo de compra desde archivos hasta aprobación humana."""
 from decimal import Decimal
+from typing import Optional
 
 from src.application.ports import OptimizationStrategy, QuoteInterpreterPort
-from src.domain.models import AllocationItem, MatchResult, NormalizedQuoteItem, PurchaseOrder
+from src.domain.models import (
+    IGV_FACTOR,
+    AllocationItem,
+    InvalidOrderTransitionError,
+    MatchResult,
+    NormalizedQuoteItem,
+    OrderStatus,
+    PurchaseOrder,
+    PurchaseRequestItem,
+    money,
+)
 from src.infrastructure.file_loader import FileLoader
 
 
@@ -23,10 +34,17 @@ class ProcurementWorkflowService:
         self.normalized_quotes: list[NormalizedQuoteItem] = []
         self.matches: list[MatchResult] = []
         self.allocations: dict[str, list[AllocationItem]] = {}
+        self.explanations: dict[str, str] = {}
         self.orders: list[PurchaseOrder] = []
 
     def run(self) -> list[PurchaseOrder]:
         """Ejecuta el flujo determinista completo hasta generar OC preliminares."""
+        self.normalized_quotes = []
+        self.matches = []
+        self.allocations = {}
+        self.explanations = {}
+        self.orders = []
+
         quote_files = {
             "A": "cotizacion_proveedor_A.csv",
             "B": "cotizacion_proveedor_B.csv",
@@ -40,17 +58,9 @@ class ProcurementWorkflowService:
             self.normalized_quotes.extend(items)
             self.matches.extend(matches)
 
-        rejected = {
-            (match.supplier_code, match.product_code)
-            for match in self.matches
-            if not match.accepted
-        }
-        valid_quotes = [
-            quote
-            for quote in self.normalized_quotes
-            if (quote.supplier_code, quote.product_code) not in rejected
-        ]
+        valid_quotes = self._filter_valid_quotes()
         self.allocations = self.strategy.optimize(self.requests, valid_quotes)
+        self.explanations = self._build_explanations(valid_quotes)
         self.orders = self._build_orders()
         return self.orders
 
@@ -65,11 +75,124 @@ class ProcurementWorkflowService:
         order.reject(approver_name, reason)
 
     def export_approved(self) -> str:
-        """Exporta únicamente si todas las OC están aprobadas."""
-        if any(order.status.value != "APPROVED" for order in self.orders):
-            raise ValueError("Todas las órdenes deben estar aprobadas antes de exportar.")
-        path = self.loader.export_orders(self.orders)
+        """Exporta las órdenes aprobadas una vez que todas han sido revisadas."""
+        if not self.orders:
+            raise InvalidOrderTransitionError("No hay órdenes generadas para exportar.")
+        if any(order.status == OrderStatus.PENDING_APPROVAL for order in self.orders):
+            raise InvalidOrderTransitionError(
+                "Todas las órdenes deben ser revisadas (aprobadas o rechazadas) antes de exportar."
+            )
+        approved_orders = [
+            order for order in self.orders if order.status == OrderStatus.APPROVED
+        ]
+        if not approved_orders:
+            raise InvalidOrderTransitionError("No hay órdenes aprobadas para exportar.")
+        path = self.loader.export_orders(approved_orders)
         return str(path)
+
+    def _filter_valid_quotes(self) -> list[NormalizedQuoteItem]:
+        rejected_by_item = {
+            (match.supplier_code, match.supplier_item_code, match.product_code)
+            for match in self.matches
+            if not match.accepted and match.supplier_item_code
+        }
+        rejected_by_product = {
+            (match.supplier_code, match.product_code)
+            for match in self.matches
+            if not match.accepted and not match.supplier_item_code
+        }
+        valid: list[NormalizedQuoteItem] = []
+        for quote in self.normalized_quotes:
+            if quote.supplier_item_code:
+                if (quote.supplier_code, quote.supplier_item_code, quote.product_code) in rejected_by_item:
+                    continue
+            elif (quote.supplier_code, quote.product_code) in rejected_by_product:
+                continue
+            valid.append(quote)
+        return valid
+
+    def _build_explanations(
+        self,
+        valid_quotes: list[NormalizedQuoteItem],
+    ) -> dict[str, str]:
+        """Genera explicaciones verificables del porqué de cada asignación."""
+        explanations: dict[str, str] = {}
+        for request in self.requests:
+            allocs = self.allocations.get(request.code, [])
+            candidates = sorted(
+                (q for q in valid_quotes if q.product_code == request.code),
+                key=lambda q: (q.normalized_unit_price(), q.supplier_code),
+            )
+            chosen_parts = []
+            for alloc in allocs:
+                supplier_name = self.suppliers[alloc.supplier_code].business_name
+                chosen_parts.append(
+                    f"{alloc.presentations} x {alloc.presentation_name} ({alloc.quantity_base} {request.base_unit}) "
+                    f"a {supplier_name} ({alloc.supplier_code}) a S/ {alloc.unit_price_ex_igv:.2f}/{request.base_unit} "
+                    f"SIN IGV (subtotal S/ {alloc.presentation_cost_ex_igv:.2f})"
+                )
+            chosen_subtotal = sum(
+                (a.presentation_cost_ex_igv for a in allocs),
+                start=Decimal("0"),
+            )
+            chosen_total = money(chosen_subtotal * IGV_FACTOR)
+
+            reasons: list[str] = []
+            if len(allocs) > 1:
+                reasons.append(
+                    "Se divide la compra porque el proveedor más barato no cubre el stock total solicitado."
+                )
+            comparison = ", ".join(
+                f"{q.supplier_code}: S/ {q.normalized_unit_price():.2f}/{request.base_unit} SIN IGV"
+                + (
+                    f" (stock {q.stock_available} {request.base_unit})"
+                    if q.stock_available is not None
+                    else " (sin límite de stock)"
+                )
+                for q in candidates
+            )
+            savings_text = self._single_supplier_savings_note(request, candidates, chosen_subtotal)
+            summary = (
+                f"Se compra {' + '.join(chosen_parts)}. "
+                f"Costo óptimo: S/ {chosen_subtotal:.2f} SIN IGV (S/ {chosen_total:.2f} CON IGV). "
+                + (" ".join(reasons) + " " if reasons else "")
+                + f"Comparativa válida: [{comparison}]."
+                + (f" {savings_text}" if savings_text else "")
+            )
+            explanations[request.code] = summary.strip()
+        return explanations
+
+    def _single_supplier_savings_note(
+        self,
+        request: PurchaseRequestItem,
+        candidates: list[NormalizedQuoteItem],
+        chosen_subtotal: Decimal,
+    ) -> str:
+        """Calcula el ahorro respecto al mejor proveedor único capaz de cubrir la demanda."""
+        single_costs: list[tuple[Decimal, str]] = []
+        for quote in candidates:
+            step = quote.units_per_presentation if quote.indivisible else 1
+            step_cost = (
+                quote.normalized_presentation_price()
+                if quote.indivisible
+                else quote.normalized_unit_price()
+            )
+            needed_steps = (request.quantity + step - 1) // step
+            needed_units = needed_steps * step
+            if quote.stock_available is not None and quote.stock_available < needed_units:
+                continue
+            single_costs.append((money(step_cost * Decimal(needed_steps)), quote.supplier_code))
+        alternatives = [(cost, code) for cost, code in single_costs if cost > chosen_subtotal]
+        if not alternatives:
+            return ""
+        best_alt_cost, best_alt_code = min(alternatives)
+        saving: Optional[Decimal] = best_alt_cost - chosen_subtotal
+        if saving and saving > 0:
+            return (
+                f"Ahorro de S/ {saving:.2f} SIN IGV frente a la mejor alternativa "
+                f"de proveedor único ({best_alt_code}: S/ {best_alt_cost:.2f})."
+            )
+        return ""
 
     def _build_orders(self) -> list[PurchaseOrder]:
         by_supplier: dict[str, list[AllocationItem]] = {}
@@ -81,14 +204,18 @@ class ProcurementWorkflowService:
         for supplier_code in sorted(by_supplier):
             supplier = self.suppliers[supplier_code]
             allocations = by_supplier[supplier_code]
-            subtotal = sum(
+            subtotal = money(sum(
                 (item.presentation_cost_ex_igv for item in allocations),
                 start=Decimal("0"),
+            ))
+            total = money(subtotal * IGV_FACTOR)
+            items_summary = ", ".join(
+                f"{a.product_code} ({a.presentations} x {a.presentation_name})"
+                for a in allocations
             )
-            subtotal = subtotal.quantize(Decimal("0.01"))
             summary = (
-                f"Asigna {sum(a.quantity_base for a in allocations)} unidades-base "
-                f"a {supplier.business_name} por un subtotal de S/ {subtotal:.2f}."
+                f"Orden para {supplier.business_name} ({supplier.delivery_time}, {supplier.payment_terms}): "
+                f"{items_summary}. Subtotal S/ {subtotal:.2f} | Total CON IGV S/ {total:.2f}."
             )
             orders.append(PurchaseOrder(
                 supplier_code=supplier_code,

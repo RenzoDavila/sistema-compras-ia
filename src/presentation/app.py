@@ -1,6 +1,7 @@
 """Aplicación Streamlit con auditoría paso a paso y aprobación humana."""
-import sys
+from decimal import Decimal
 from pathlib import Path
+import sys
 
 import pandas as pd
 import streamlit as st
@@ -12,99 +13,237 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.application.strategies import MinCostSplitStrategy
 from src.application.workflow_service import ProcurementWorkflowService
 from src.config import ConfigurationError, Settings
+from src.domain.models import (
+    IGV_FACTOR,
+    InsufficientStockError,
+    InvalidOrderTransitionError,
+    OrderStatus,
+    QuoteValidationError,
+    money,
+)
 from src.infrastructure.file_loader import FileLoader
 from src.infrastructure.llm_quote_adapter import OpenAICompatibleQuoteAdapter
 
 
 st.set_page_config(page_title="Sistema Inteligente de Compras", layout="wide")
 st.title("Sistema Inteligente de Compras")
+st.caption("Grupo Horizonte S.A.C. · Interpretación agéntica, optimización determinista y aprobación humana")
 
 loader = FileLoader(PROJECT_ROOT / "data", PROJECT_ROOT / "output")
 
 if st.button("Cargar caso desde ./data"):
     st.session_state["loaded"] = True
-    st.success("Archivos del caso cargados.")
 
 if st.session_state.get("loaded"):
-    st.subheader("Paso 1 - Solicitud y proveedores")
+    st.subheader("Paso 1 - Solicitud, proveedores y cotizaciones crudas")
     col1, col2 = st.columns(2)
     with col1:
-        st.dataframe(pd.DataFrame([item.model_dump() for item in loader.load_requests()]))
+        st.markdown("**Solicitud de compra**")
+        st.dataframe(
+            pd.DataFrame([item.model_dump() for item in loader.load_requests()]),
+            hide_index=True,
+        )
     with col2:
-        st.dataframe(pd.DataFrame([item.model_dump() for item in loader.load_suppliers().values()]))
+        st.markdown("**Proveedores registrados**")
+        st.dataframe(
+            pd.DataFrame([item.model_dump() for item in loader.load_suppliers().values()]),
+            hide_index=True,
+        )
 
-    if st.button("Interpretar cotizaciones y optimizar"):
+    with st.expander("Ver cotizaciones originales recibidas (CSV / texto libre)"):
+        tab_a, tab_b, tab_c = st.tabs([
+            "Proveedor A (CSV)",
+            "Proveedor B (CSV ; y coma decimal)",
+            "Proveedor C (Correo texto libre)",
+        ])
+        with tab_a:
+            st.code(loader.read_quote("cotizacion_proveedor_A.csv"), language="csv")
+        with tab_b:
+            st.code(loader.read_quote("cotizacion_proveedor_B.csv"), language="csv")
+        with tab_c:
+            st.code(loader.read_quote("cotizacion_proveedor_C.txt"), language="text")
+
+    if st.button("Interpretar cotizaciones con Agente IA y optimizar", type="primary"):
         try:
-            settings = Settings(PROJECT_ROOT / ".env")
-            adapter = OpenAICompatibleQuoteAdapter(settings)
-            workflow = ProcurementWorkflowService(
-                loader, adapter, MinCostSplitStrategy()
-            )
-            workflow.run()
+            with st.spinner("Interpretando las 3 cotizaciones con el agente de IA y optimizando..."):
+                settings = Settings(PROJECT_ROOT / ".env")
+                adapter = OpenAICompatibleQuoteAdapter(settings)
+                workflow = ProcurementWorkflowService(
+                    loader, adapter, MinCostSplitStrategy()
+                )
+                workflow.run()
             st.session_state["workflow"] = workflow
-            st.success("Cotizaciones interpretadas y asignación calculada.")
-        except (ConfigurationError, ValueError) as exc:
+            st.session_state.pop("exported_json", None)
+            st.session_state.pop("exported_path", None)
+            st.success("Cotizaciones interpretadas, validadas y asignadas al menor costo.")
+        except (ConfigurationError, QuoteValidationError, InsufficientStockError, ValueError) as exc:
             st.error(str(exc))
+        except Exception as exc:
+            st.error(f"Error al ejecutar el agente LLM: {exc}")
 
 if "workflow" in st.session_state:
     workflow: ProcurementWorkflowService = st.session_state["workflow"]
 
-    st.subheader("Paso 2 - Cotizaciones normalizadas")
-    st.dataframe(pd.DataFrame([item.model_dump(mode="json") for item in workflow.normalized_quotes]))
+    st.subheader("Paso 2 - Equivalencias técnicas y comparativa normalizada")
+    eval_rows = [
+        {
+            "Proveedor": m.supplier_code,
+            "Ítem proveedor": m.supplier_item_code or "-",
+            "Producto solicitud": m.product_code,
+            "Descripción cotizada": m.description or m.product_code,
+            "Estado": "Aceptado" if m.accepted else "Descartado",
+            "Motivo técnico": m.reason,
+        }
+        for m in workflow.matches
+    ]
+    st.markdown("**Evaluación de equivalencias y descartes**")
+    st.dataframe(pd.DataFrame(eval_rows), hide_index=True)
 
-    st.subheader("Items descartados")
-    discarded = [match.model_dump() for match in workflow.matches if not match.accepted]
-    st.dataframe(pd.DataFrame(discarded) if discarded else pd.DataFrame({"resultado": ["Sin descartes"]}))
+    discarded = [m for m in workflow.matches if not m.accepted]
+    if discarded:
+        st.info(
+            "Ítems descartados por incumplir especificación: "
+            + "; ".join(f"{m.supplier_code} ({m.supplier_item_code or m.product_code}): {m.reason}" for m in discarded)
+        )
 
-    st.subheader("Paso 3 - Asignación óptima")
-    rows = []
-    for product_code, allocations in workflow.allocations.items():
-        for allocation in allocations:
-            rows.append({
-                "Producto": product_code,
+    st.markdown("**Comparativa en las mismas condiciones (unidad base, SIN/CON IGV y disponibilidad)**")
+    comp_rows = [
+        {
+            "Producto": item.product_code,
+            "Proveedor": item.supplier_code,
+            "Ítem": item.supplier_item_code or "-",
+            "Presentación": item.sale_unit,
+            "Unid./Pres.": item.units_per_presentation,
+            "Precio pres. original": f"S/ {item.presentation_price:.2f}",
+            "Incluye IGV": "Sí" if item.includes_igv else "No",
+            "P.U. SIN IGV": f"S/ {item.normalized_unit_price():.2f}",
+            "P.U. CON IGV": f"S/ {item.normalized_unit_price_inc_igv():.2f}",
+            "Stock (pres.)": str(item.stock_presentations()) if item.stock_presentations() is not None else "Sin límite",
+            "Stock (unid. base)": str(item.stock_available) if item.stock_available is not None else "Sin límite",
+        }
+        for item in sorted(
+            workflow.normalized_quotes,
+            key=lambda q: (q.product_code, q.normalized_unit_price(), q.supplier_code),
+        )
+    ]
+    st.dataframe(pd.DataFrame(comp_rows), hide_index=True)
+
+    st.subheader("Paso 3 - Propuesta de menor costo y justificación")
+    total_subtotal = money(sum((o.subtotal for o in workflow.orders), Decimal("0")))
+    total_igv = money(sum((o.igv for o in workflow.orders), Decimal("0")))
+    total_grand = money(sum((o.total for o in workflow.orders), Decimal("0")))
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Subtotal global SIN IGV", f"S/ {total_subtotal:.2f}")
+    m2.metric("IGV 18% global", f"S/ {total_igv:.2f}")
+    m3.metric("Total global CON IGV", f"S/ {total_grand:.2f}")
+
+    alloc_rows = []
+    for request in workflow.requests:
+        for allocation in workflow.allocations.get(request.code, []):
+            line_inc_igv = money(allocation.presentation_cost_ex_igv * IGV_FACTOR)
+            alloc_rows.append({
+                "Producto": allocation.product_code,
+                "Descripción": allocation.product_name or request.name,
                 "Proveedor": allocation.supplier_code,
                 "Presentación": allocation.presentation_name,
-                "Cantidad": allocation.presentations,
-                "Unidades base": allocation.quantity_base,
-                "Costo SIN IGV": f"S/ {allocation.presentation_cost_ex_igv:.2f}",
+                "Cantidad pres.": allocation.presentations,
+                "Unid. base": f"{allocation.quantity_base} {allocation.base_unit or request.base_unit}",
+                "P.U. SIN IGV": f"S/ {allocation.unit_price_ex_igv:.2f}",
+                "Subtotal SIN IGV": f"S/ {allocation.presentation_cost_ex_igv:.2f}",
+                "Total CON IGV": f"S/ {line_inc_igv:.2f}",
             })
-    st.dataframe(pd.DataFrame(rows))
+    st.dataframe(pd.DataFrame(alloc_rows), hide_index=True)
 
-    st.subheader("Paso 4 - Órdenes de compra preliminares")
+    st.markdown("**Explicación por producto**")
+    for request in workflow.requests:
+        explanation = workflow.explanations.get(request.code)
+        if explanation:
+            st.markdown(f"- **{request.code} ({request.name})**: {explanation}")
+
+    st.subheader("Paso 4 - Órdenes de compra preliminares y aprobación humana")
     for order in workflow.orders:
-        with st.expander(f"Proveedor {order.supplier_code} - {order.supplier.business_name}", expanded=True):
+        status_label = {
+            OrderStatus.PENDING_APPROVAL: "PENDIENTE DE APROBACIÓN",
+            OrderStatus.APPROVED: "APROBADA",
+            OrderStatus.REJECTED: "RECHAZADA",
+        }[order.status]
+        with st.expander(
+            f"OC Proveedor {order.supplier_code} - {order.supplier.business_name} [{status_label}]",
+            expanded=True,
+        ):
+            st.caption(
+                f"Contacto: {order.supplier.contact} ({order.supplier.email}) · "
+                f"Entrega: {order.supplier.delivery_time} · Pago: {order.supplier.payment_terms}"
+            )
             st.write(order.executive_summary)
-            st.dataframe(pd.DataFrame([item.model_dump(mode="json") for item in order.allocations]))
+            order_rows = [
+                {
+                    "Producto": a.product_code,
+                    "Descripción": a.product_name or a.product_code,
+                    "Presentación": a.presentation_name,
+                    "Cant. pres.": a.presentations,
+                    "Unid. base": a.quantity_base,
+                    "P.U. SIN IGV": f"S/ {a.unit_price_ex_igv:.2f}",
+                    "Subtotal SIN IGV": f"S/ {a.presentation_cost_ex_igv:.2f}",
+                    "Total CON IGV": f"S/ {money(a.presentation_cost_ex_igv * IGV_FACTOR):.2f}",
+                }
+                for a in order.allocations
+            ]
+            st.dataframe(pd.DataFrame(order_rows), hide_index=True)
             c1, c2, c3 = st.columns(3)
             c1.metric("Subtotal SIN IGV", f"S/ {order.subtotal:.2f}")
             c2.metric("IGV 18%", f"S/ {order.igv:.2f}")
-            c3.metric("Total", f"S/ {order.total:.2f}")
+            c3.metric("Total CON IGV", f"S/ {order.total:.2f}")
 
-            approver = st.text_input(
-                "Nombre del aprobador",
-                key=f"approver_{order.supplier_code}",
-            )
-            col1, col2 = st.columns(2)
-            if col1.button("Aprobar", key=f"approve_{order.supplier_code}"):
-                try:
-                    workflow.approve_order(order, approver)
-                    st.success("Orden aprobada.")
-                except Exception as exc:
-                    st.error(str(exc))
-            if col2.button("Rechazar", key=f"reject_{order.supplier_code}"):
-                reason = st.text_input(
-                    "Motivo", key=f"reason_{order.supplier_code}"
+            if order.status == OrderStatus.PENDING_APPROVAL:
+                approver = st.text_input(
+                    "Nombre del aprobador",
+                    key=f"approver_{order.supplier_code}",
                 )
-                try:
-                    workflow.reject_order(order, approver, reason)
-                    st.warning("Orden rechazada.")
-                except Exception as exc:
-                    st.error(str(exc))
-            st.write(f"Estado: **{order.status.value}**")
+                reason = st.text_input(
+                    "Motivo de rechazo (obligatorio solo si rechaza)",
+                    key=f"reason_{order.supplier_code}",
+                )
+                col1, col2 = st.columns(2)
+                if col1.button("Aprobar orden", key=f"approve_{order.supplier_code}", type="primary"):
+                    try:
+                        workflow.approve_order(order, approver)
+                        st.rerun()
+                    except InvalidOrderTransitionError as exc:
+                        st.error(str(exc))
+                if col2.button("Rechazar orden", key=f"reject_{order.supplier_code}"):
+                    try:
+                        workflow.reject_order(order, approver, reason)
+                        st.rerun()
+                    except InvalidOrderTransitionError as exc:
+                        st.error(str(exc))
+            elif order.status == OrderStatus.APPROVED:
+                st.success(
+                    f"Orden APROBADA por {order.approver_name} el "
+                    f"{order.approved_at.strftime('%Y-%m-%d %H:%M:%S') if order.approved_at else ''}."
+                )
+            else:
+                st.warning(
+                    f"Orden RECHAZADA por {order.approver_name} "
+                    f"({order.approved_at.strftime('%Y-%m-%d %H:%M:%S') if order.approved_at else ''}). "
+                    f"Motivo: {order.rejection_reason}"
+                )
 
-    if st.button("Exportar aprobadas"):
+    if st.button("Exportar órdenes aprobadas"):
         try:
             path = workflow.export_approved()
-            st.success(f"Exportado en {path}")
-        except Exception as exc:
+            st.session_state["exported_path"] = path
+            st.session_state["exported_json"] = Path(path).read_text(encoding="utf-8")
+        except (InvalidOrderTransitionError, ValueError) as exc:
             st.error(str(exc))
+
+    if "exported_json" in st.session_state:
+        st.success(f"Órdenes aprobadas exportadas en `{st.session_state['exported_path']}`")
+        st.download_button(
+            "Descargar ordenes_compra_aprobadas.json",
+            data=st.session_state["exported_json"],
+            file_name="ordenes_compra_aprobadas.json",
+            mime="application/json",
+        )
+        with st.expander("Vista previa del JSON exportado"):
+            st.code(st.session_state["exported_json"], language="json")
