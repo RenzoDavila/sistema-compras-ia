@@ -114,6 +114,6 @@ class MinCostSplitStrategy:
                 units_per_presentation=step_units,
                 quantity_base=quantity_base,
                 unit_price_ex_igv=quote.normalized_unit_price(),
-                presentation_cost_ex_igv=money(step_cost * Decimal(presentations)),
+                line_subtotal_ex_igv=money(step_cost * Decimal(presentations)),
             ))
         return allocations

@@ -10,6 +10,7 @@ from src.application.ports import (
 )
 from src.domain.models import (
     IGV_FACTOR,
+    IGV_RATE,
     AllocationItem,
     InvalidOrderTransitionError,
     MatchResult,
@@ -20,6 +21,10 @@ from src.domain.models import (
     money,
 )
 from src.infrastructure.file_loader import FileLoader
+
+
+def _format_soles(value: Decimal) -> str:
+    return f"{value:,.2f}"
 
 
 class ProcurementWorkflowService:
@@ -148,11 +153,11 @@ class ProcurementWorkflowService:
                 supplier_name = self.suppliers[alloc.supplier_code].business_name
                 chosen_parts.append(
                     f"{alloc.presentations} x {alloc.presentation_name} ({alloc.quantity_base} {request.base_unit}) "
-                    f"a {supplier_name} ({alloc.supplier_code}) a S/ {alloc.unit_price_ex_igv:.2f}/{request.base_unit} "
-                    f"SIN IGV (subtotal S/ {alloc.presentation_cost_ex_igv:.2f})"
+                    f"a {supplier_name} ({alloc.supplier_code}) a S/ {_format_soles(alloc.unit_price_ex_igv)}/{request.base_unit} "
+                    f"SIN IGV (subtotal S/ {_format_soles(alloc.line_subtotal_ex_igv)})"
                 )
             chosen_subtotal = sum(
-                (a.presentation_cost_ex_igv for a in allocs),
+                (a.line_subtotal_ex_igv for a in allocs),
                 start=Decimal("0"),
             )
             chosen_total = money(chosen_subtotal * IGV_FACTOR)
@@ -160,10 +165,11 @@ class ProcurementWorkflowService:
             reasons: list[str] = []
             if len(allocs) > 1:
                 reasons.append(
-                    "Se divide la compra porque el proveedor más barato no cubre el stock total solicitado."
+                    "Se divide la compra porque el proveedor más económico no cubre toda la demanda; "
+                    "la combinación respeta stock y empaques al menor costo total."
                 )
             comparison = ", ".join(
-                f"{q.supplier_code}: S/ {q.normalized_unit_price():.2f}/{request.base_unit} SIN IGV"
+                f"{q.supplier_code}: S/ {_format_soles(q.normalized_unit_price())}/{request.base_unit} SIN IGV"
                 + (
                     f" (stock {q.stock_available} {request.base_unit})"
                     if q.stock_available is not None
@@ -174,7 +180,8 @@ class ProcurementWorkflowService:
             savings_text = self._single_supplier_savings_note(request, candidates, chosen_subtotal)
             summary = (
                 f"Se compra {' + '.join(chosen_parts)}. "
-                f"Costo óptimo: S/ {chosen_subtotal:.2f} SIN IGV (S/ {chosen_total:.2f} CON IGV). "
+                f"Costo óptimo: S/ {_format_soles(chosen_subtotal)} SIN IGV "
+                f"(S/ {_format_soles(chosen_total)} CON IGV). "
                 + (" ".join(reasons) + " " if reasons else "")
                 + f"Comparativa válida: [{comparison}]."
                 + (f" {savings_text}" if savings_text else "")
@@ -209,8 +216,8 @@ class ProcurementWorkflowService:
         saving: Optional[Decimal] = best_alt_cost - chosen_subtotal
         if saving and saving > 0:
             return (
-                f"Ahorro de S/ {saving:.2f} SIN IGV frente a la mejor alternativa "
-                f"de proveedor único ({best_alt_code}: S/ {best_alt_cost:.2f})."
+                f"Ahorro de S/ {_format_soles(saving)} SIN IGV frente a la mejor alternativa "
+                f"de proveedor único ({best_alt_code}: S/ {_format_soles(best_alt_cost)})."
             )
         return ""
 
@@ -225,17 +232,37 @@ class ProcurementWorkflowService:
             supplier = self.suppliers[supplier_code]
             allocations = by_supplier[supplier_code]
             subtotal = money(sum(
-                (item.presentation_cost_ex_igv for item in allocations),
+                (item.line_subtotal_ex_igv for item in allocations),
                 start=Decimal("0"),
             ))
+            igv = money(subtotal * IGV_RATE)
             total = money(subtotal * IGV_FACTOR)
             items_summary = ", ".join(
                 f"{a.product_code} ({a.presentations} x {a.presentation_name})"
                 for a in allocations
             )
+            product_codes = dict.fromkeys(a.product_code for a in allocations)
+            product_reasons = []
+            for product_code in product_codes:
+                product_allocations = self.allocations[product_code]
+                supplier_quantities = " y ".join(
+                    f"{allocation.supplier_code} "
+                    f"({allocation.quantity_base} {allocation.base_unit})"
+                    for allocation in product_allocations
+                )
+                if len(product_allocations) > 1:
+                    reason = "reparto por disponibilidad limitada y menor costo total"
+                else:
+                    reason = "oferta conforme de menor costo factible"
+                product_reasons.append(f"- {product_code}: {supplier_quantities}; {reason}.")
             summary = (
-                f"Orden para {supplier.business_name} ({supplier.delivery_time}, {supplier.payment_terms}): "
-                f"{items_summary}. Subtotal S/ {subtotal:.2f} | Total CON IGV S/ {total:.2f}."
+                f"Orden para {supplier.business_name} ({supplier.delivery_time}, {supplier.payment_terms}).\n"
+                f"Ítems: {items_summary}.\n"
+                f"Subtotal S/ {_format_soles(subtotal)} | IGV (18%) S/ {_format_soles(igv)} | "
+                f"Total S/ {_format_soles(total)}.\n"
+                "Criterio: menor costo total SIN IGV, respetando stock y empaques; "
+                "se excluyen ofertas que no cumplen las especificaciones técnicas.\n"
+                "Justificación por producto:\n" + "\n".join(product_reasons)
             )
             orders.append(PurchaseOrder(
                 supplier_code=supplier_code,

@@ -114,13 +114,13 @@ class SimulatedEmailNotifier:
                 f"- {item.product_name or item.product_code} ({item.product_code}): "
                 f"{item.presentations} x {item.presentation_name} = "
                 f"{item.quantity_base} {item.base_unit}; "
-                f"subtotal S/ {item.presentation_cost_ex_igv:.2f} SIN IGV."
+                f"subtotal S/ {item.line_subtotal_ex_igv:,.2f} SIN IGV."
             )
         lines.extend([
             "",
-            f"Subtotal: S/ {order.subtotal:.2f}",
-            f"IGV (18%): S/ {order.igv:.2f}",
-            f"Total: S/ {order.total:.2f}",
+            f"Subtotal: S/ {order.subtotal:,.2f}",
+            f"IGV (18%): S/ {order.igv:,.2f}",
+            f"Total: S/ {order.total:,.2f}",
             f"Plazo de entrega: {supplier.delivery_time}",
             f"Forma de pago: {supplier.payment_terms}",
             f"Aprobador: {order.approver_name}",

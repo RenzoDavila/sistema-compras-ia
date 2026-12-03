@@ -40,13 +40,32 @@ if st.session_state.get("loaded"):
     with col1:
         st.markdown("**Solicitud de compra**")
         st.dataframe(
-            pd.DataFrame([item.model_dump() for item in loader.load_requests()]),
+            pd.DataFrame([
+                {
+                    "Código": item.code,
+                    "Producto": item.name,
+                    "Especificación": item.specification,
+                    "Cantidad solicitada": item.quantity,
+                    "Unidad base": item.base_unit,
+                }
+                for item in loader.load_requests()
+            ]),
             hide_index=True,
         )
     with col2:
         st.markdown("**Proveedores registrados**")
         st.dataframe(
-            pd.DataFrame([item.model_dump() for item in loader.load_suppliers().values()]),
+            pd.DataFrame([
+                {
+                    "Código": item.code,
+                    "Razón social": item.business_name,
+                    "Contacto": item.contact,
+                    "Correo": item.email,
+                    "Plazo de entrega": item.delivery_time,
+                    "Forma de pago": item.payment_terms,
+                }
+                for item in loader.load_suppliers().values()
+            ]),
             hide_index=True,
         )
 
@@ -93,11 +112,11 @@ if "workflow" in st.session_state:
     st.subheader("Paso 2 - Equivalencias técnicas y comparativa normalizada")
     eval_rows = [
         {
-            "Proveedor": m.supplier_code,
-            "Ítem proveedor": m.supplier_item_code or "-",
-            "Producto solicitud": m.product_code,
+            "Código de proveedor": m.supplier_code,
+            "Ítem del proveedor": m.supplier_item_code or "-",
+            "Código de solicitud": m.product_code,
             "Descripción cotizada": m.description or m.product_code,
-            "Estado": "Aceptado" if m.accepted else "Descartado",
+            "Resultado": "Aceptado" if m.accepted else "Descartado",
             "Motivo técnico": m.reason,
         }
         for m in workflow.matches
@@ -115,17 +134,17 @@ if "workflow" in st.session_state:
     st.markdown("**Comparativa en las mismas condiciones (unidad base, SIN/CON IGV y disponibilidad)**")
     comp_rows = [
         {
-            "Producto": item.product_code,
-            "Proveedor": item.supplier_code,
-            "Ítem": item.supplier_item_code or "-",
+            "Código de solicitud": item.product_code,
+            "Código de proveedor": item.supplier_code,
+            "Código de artículo": item.supplier_item_code or "-",
             "Presentación": item.sale_unit,
-            "Unid./Pres.": item.units_per_presentation,
-            "Precio pres. original": f"S/ {item.presentation_price:.2f}",
+            "Unidades por presentación": item.units_per_presentation,
+            "Precio de presentación original": f"S/ {item.presentation_price:,.2f}",
             "Incluye IGV": "Sí" if item.includes_igv else "No",
-            "P.U. SIN IGV": f"S/ {item.normalized_unit_price():.2f}",
-            "P.U. CON IGV": f"S/ {item.normalized_unit_price_inc_igv():.2f}",
-            "Stock (pres.)": str(item.stock_presentations()) if item.stock_presentations() is not None else "Sin límite",
-            "Stock (unid. base)": str(item.stock_available) if item.stock_available is not None else "Sin límite",
+            "Precio unitario sin IGV": f"S/ {item.normalized_unit_price():,.2f}",
+            "Precio unitario con IGV": f"S/ {item.normalized_unit_price_inc_igv():,.2f}",
+            "Stock (presentaciones)": str(item.stock_presentations()) if item.stock_presentations() is not None else "Sin límite",
+            "Stock (unidades base)": str(item.stock_available) if item.stock_available is not None else "Sin límite",
         }
         for item in sorted(
             workflow.normalized_quotes,
@@ -139,24 +158,24 @@ if "workflow" in st.session_state:
     total_igv = money(sum((o.igv for o in workflow.orders), Decimal("0")))
     total_grand = money(sum((o.total for o in workflow.orders), Decimal("0")))
     m1, m2, m3 = st.columns(3)
-    m1.metric("Subtotal global SIN IGV", f"S/ {total_subtotal:.2f}")
-    m2.metric("IGV 18% global", f"S/ {total_igv:.2f}")
-    m3.metric("Total global CON IGV", f"S/ {total_grand:.2f}")
+    m1.metric("Subtotal global SIN IGV", f"S/ {total_subtotal:,.2f}")
+    m2.metric("IGV 18% global", f"S/ {total_igv:,.2f}")
+    m3.metric("Total global CON IGV", f"S/ {total_grand:,.2f}")
 
     alloc_rows = []
     for request in workflow.requests:
         for allocation in workflow.allocations.get(request.code, []):
-            line_inc_igv = money(allocation.presentation_cost_ex_igv * IGV_FACTOR)
+            line_inc_igv = money(allocation.line_subtotal_ex_igv * IGV_FACTOR)
             alloc_rows.append({
-                "Producto": allocation.product_code,
+                "Código de producto": allocation.product_code,
                 "Descripción": allocation.product_name or request.name,
-                "Proveedor": allocation.supplier_code,
+                "Código de proveedor": allocation.supplier_code,
                 "Presentación": allocation.presentation_name,
-                "Cantidad pres.": allocation.presentations,
-                "Unid. base": f"{allocation.quantity_base} {allocation.base_unit or request.base_unit}",
-                "P.U. SIN IGV": f"S/ {allocation.unit_price_ex_igv:.2f}",
-                "Subtotal SIN IGV": f"S/ {allocation.presentation_cost_ex_igv:.2f}",
-                "Total CON IGV": f"S/ {line_inc_igv:.2f}",
+                "Cantidad de presentaciones": allocation.presentations,
+                "Cantidad en unidad base": f"{allocation.quantity_base} {allocation.base_unit or request.base_unit}",
+                "Precio unitario sin IGV": f"S/ {allocation.unit_price_ex_igv:,.2f}",
+                "Subtotal de línea sin IGV": f"S/ {allocation.line_subtotal_ex_igv:,.2f}",
+                "Total de línea con IGV": f"S/ {line_inc_igv:,.2f}",
             })
     st.dataframe(pd.DataFrame(alloc_rows), hide_index=True)
 
@@ -184,22 +203,22 @@ if "workflow" in st.session_state:
             st.write(order.executive_summary)
             order_rows = [
                 {
-                    "Producto": a.product_code,
+                    "Código de producto": a.product_code,
                     "Descripción": a.product_name or a.product_code,
                     "Presentación": a.presentation_name,
-                    "Cant. pres.": a.presentations,
-                    "Unid. base": a.quantity_base,
-                    "P.U. SIN IGV": f"S/ {a.unit_price_ex_igv:.2f}",
-                    "Subtotal SIN IGV": f"S/ {a.presentation_cost_ex_igv:.2f}",
-                    "Total CON IGV": f"S/ {money(a.presentation_cost_ex_igv * IGV_FACTOR):.2f}",
+                    "Cantidad de presentaciones": a.presentations,
+                    "Cantidad en unidad base": a.quantity_base,
+                    "Precio unitario sin IGV": f"S/ {a.unit_price_ex_igv:,.2f}",
+                    "Subtotal de línea sin IGV": f"S/ {a.line_subtotal_ex_igv:,.2f}",
+                    "Total de línea con IGV": f"S/ {money(a.line_subtotal_ex_igv * IGV_FACTOR):,.2f}",
                 }
                 for a in order.allocations
             ]
             st.dataframe(pd.DataFrame(order_rows), hide_index=True)
             c1, c2, c3 = st.columns(3)
-            c1.metric("Subtotal SIN IGV", f"S/ {order.subtotal:.2f}")
-            c2.metric("IGV 18%", f"S/ {order.igv:.2f}")
-            c3.metric("Total CON IGV", f"S/ {order.total:.2f}")
+            c1.metric("Subtotal SIN IGV", f"S/ {order.subtotal:,.2f}")
+            c2.metric("IGV 18%", f"S/ {order.igv:,.2f}")
+            c3.metric("Total CON IGV", f"S/ {order.total:,.2f}")
 
             if order.status == OrderStatus.PENDING_APPROVAL:
                 approver = st.text_input(
@@ -228,29 +247,38 @@ if "workflow" in st.session_state:
                     f"Orden APROBADA por {order.approver_name} el "
                     f"{order.approved_at.strftime('%Y-%m-%d %H:%M:%S') if order.approved_at else ''}."
                 )
-                preview_key = f"mail_preview_{order.supplier_code}"
-                if st.button(
-                    "Enviar OC por correo (simulado)",
-                    key=f"send_order_{order.supplier_code}",
-                ):
-                    try:
-                        st.session_state[preview_key] = workflow.send_purchase_order(order)
-                        st.success("Correo simulado generado; no se envió por SMTP.")
-                    except (InvalidOrderTransitionError, ValueError, RuntimeError) as exc:
-                        st.error(str(exc))
-                if preview_key in st.session_state:
-                    preview = st.session_state[preview_key]
-                    with st.expander("Vista previa del correo simulado"):
-                        st.write(f"**Destinatario:** {preview['recipient']}")
-                        st.write(f"**Asunto:** {preview['subject']}")
-                        st.write(f"**Archivo .eml:** `{preview['path']}`")
-                        st.text(preview["body"])
             else:
                 st.warning(
                     f"Orden RECHAZADA por {order.approver_name} "
                     f"({order.approved_at.strftime('%Y-%m-%d %H:%M:%S') if order.approved_at else ''}). "
                     f"Motivo: {order.rejection_reason}"
                 )
+
+    st.subheader("Paso 5 - Envío simulado de órdenes aprobadas")
+    approved_orders = [
+        order for order in workflow.orders if order.status == OrderStatus.APPROVED
+    ]
+    if not approved_orders:
+        st.info("No hay órdenes aprobadas para preparar correos.")
+    for order in approved_orders:
+        st.markdown(f"**Proveedor {order.supplier_code}: {order.supplier.business_name}**")
+        preview_key = f"mail_preview_{order.supplier_code}"
+        if st.button(
+            "Enviar OC por correo (simulado)",
+            key=f"send_order_{order.supplier_code}",
+        ):
+            try:
+                st.session_state[preview_key] = workflow.send_purchase_order(order)
+                st.success("Correo simulado generado; no se envió por SMTP.")
+            except (InvalidOrderTransitionError, ValueError, RuntimeError) as exc:
+                st.error(str(exc))
+        if preview_key in st.session_state:
+            preview = st.session_state[preview_key]
+            with st.expander(f"Vista previa del correo - proveedor {order.supplier_code}"):
+                st.write(f"**Destinatario:** {preview['recipient']}")
+                st.write(f"**Asunto:** {preview['subject']}")
+                st.write(f"**Archivo .eml:** `{preview['path']}`")
+                st.text(preview["body"])
 
     if st.button("Exportar órdenes aprobadas"):
         try:

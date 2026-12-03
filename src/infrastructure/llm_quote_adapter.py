@@ -112,7 +112,7 @@ class OpenAICompatibleQuoteAdapter:
         system = (
             "Eres un extractor y evaluador técnico de cotizaciones comerciales. "
             "Devuelve SOLO un objeto JSON con la forma:\n"
-            '{"items":[{"supplier_item_code":string,"product_code":string|null,'
+            '{"items":[{"supplier_item_code":string|null,"product_code":string|null,'
             '"description":string,"accepted":boolean,"reason":string,'
             '"sale_unit":string,"units_per_presentation":number,'
             '"presentation_price":number|string,"includes_igv":boolean,'
@@ -131,7 +131,9 @@ class OpenAICompatibleQuoteAdapter:
             "stock_unit es 'presentation' si el stock está en unidades de venta (cajas, paquetes, sacos, bolsas, resmas) "
             "o 'base_unit' si está en unidades base individuales.\n"
             "7. indivisible=true si se vende por empaque cerrado/presentación fija; false si se vende suelto por unidad base.\n"
-            "8. El agente NO calcula IGV, costos unitarios, conversiones de stock ni totales."
+            "8. El agente NO calcula IGV, costos unitarios, conversiones de stock ni totales.\n"
+            "9. supplier_item_code debe copiarse literalmente de la cotización; "
+            "si no se indica un código, devuelve null (o 'N/A'). Nunca inventes SKU."
         )
         safe_quote = _sanitize_untrusted_quote(raw_quote)
         user = (
@@ -175,7 +177,20 @@ class OpenAICompatibleQuoteAdapter:
         for raw_item in payload["items"]:
             if not isinstance(raw_item, dict):
                 raise QuoteValidationError("Cada elemento de 'items' debe ser un objeto JSON.")
-            supplier_item_code = str(raw_item.get("supplier_item_code") or "").strip()
+            raw_supplier_item_code = raw_item.get("supplier_item_code")
+            supplier_item_code = (
+                ""
+                if raw_supplier_item_code is None
+                or str(raw_supplier_item_code).strip().upper() == "N/A"
+                else str(raw_supplier_item_code).strip()
+            )
+            if supplier_item_code and not re.search(
+                rf"(?<!\w){re.escape(supplier_item_code)}(?!\w)",
+                raw_quote,
+            ):
+                raise QuoteValidationError(
+                    f"El código de proveedor {supplier_item_code} no aparece literalmente en la cotización."
+                )
             product_code = str(raw_item.get("product_code") or "").strip()
             description = str(raw_item.get("description") or "").strip()
             accepted = _parse_boolean(raw_item.get("accepted"), "accepted")

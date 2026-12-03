@@ -160,12 +160,12 @@ class AllocationItem(BaseModel):
     units_per_presentation: int = Field(gt=0)
     quantity_base: int
     unit_price_ex_igv: Decimal
-    presentation_cost_ex_igv: Decimal
+    line_subtotal_ex_igv: Decimal
     product_name: str = ""
     supplier_item_code: str = ""
     base_unit: str = ""
 
-    @field_validator("unit_price_ex_igv", "presentation_cost_ex_igv", mode="before")
+    @field_validator("unit_price_ex_igv", "line_subtotal_ex_igv", mode="before")
     @classmethod
     def decimal_values(cls, value: object) -> Decimal:
         return decimal_from(value)
@@ -185,7 +185,7 @@ class PurchaseOrder(BaseModel):
 
     @property
     def subtotal(self) -> Decimal:
-        return money(sum((a.presentation_cost_ex_igv for a in self.allocations), Decimal("0")))
+        return money(sum((a.line_subtotal_ex_igv for a in self.allocations), Decimal("0")))
 
     @property
     def igv(self) -> Decimal:
