@@ -1,0 +1,4 @@
+id,razon_social,contacto,correo,plazo_entrega,forma_pago
+A,Suministros Pacífico S.A.C.,Jorge Salas,ventas@suministros-pacifico.example.com,72 horas,Crédito 30 días
+B,Comercial Lima Norte E.I.R.L.,Lucía Paredes,cotizaciones@comercial-limanorte.example.com,24 horas,Contado
+C,Distribuidora Rimac S.A.C.,Rosa Quispe,ventas@distribuidora-rimac.example.com,48 horas,Crédito 15 días
