@@ -1,12 +1,21 @@
 """Interfaces de entrada y salida para conservar inversión de dependencias."""
-from typing import Protocol
+from typing import Protocol, TypedDict
 
 from src.domain.models import (
     AllocationItem,
     MatchResult,
     NormalizedQuoteItem,
+    PurchaseOrder,
     PurchaseRequestItem,
+    Supplier,
 )
+
+
+class OrderNotificationPreview(TypedDict):
+    recipient: str
+    subject: str
+    body: str
+    path: str
 
 
 class QuoteInterpreterPort(Protocol):
@@ -19,6 +28,18 @@ class QuoteInterpreterPort(Protocol):
         requests: list[PurchaseRequestItem],
     ) -> tuple[list[NormalizedQuoteItem], list[MatchResult]]:
         """Interpreta una cotización heterogénea y devuelve items y equivalencias."""
+        ...
+
+
+class OrderNotifierPort(Protocol):
+    """Contrato para notificar órdenes aprobadas sin acoplarse al transporte."""
+
+    def send_purchase_order(
+        self,
+        order: PurchaseOrder,
+        supplier: Supplier,
+    ) -> OrderNotificationPreview:
+        """Genera y devuelve la vista previa de la notificación de compra."""
         ...
 
 

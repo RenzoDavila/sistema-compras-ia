@@ -46,6 +46,12 @@ def _parse_positive_or_zero_int(value: Any, field_name: str) -> int:
     raise QuoteValidationError(f"{field_name} debe ser un entero válido.")
 
 
+def _parse_boolean(value: Any, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise QuoteValidationError(f"{field_name} debe ser booleano.")
+    return value
+
+
 def _resolve_stock_base_units(
     raw_stock: Any,
     stock_unit: Optional[str],
@@ -169,14 +175,11 @@ class OpenAICompatibleQuoteAdapter:
         for raw_item in payload["items"]:
             if not isinstance(raw_item, dict):
                 raise QuoteValidationError("Cada elemento de 'items' debe ser un objeto JSON.")
-            try:
-                supplier_item_code = str(raw_item.get("supplier_item_code") or "").strip()
-                product_code = str(raw_item.get("product_code") or "").strip()
-                description = str(raw_item.get("description") or "").strip()
-                accepted = bool(raw_item.get("accepted", True))
-                reason = str(raw_item.get("reason") or "").strip()
-            except Exception as exc:
-                raise QuoteValidationError("Estructura de equivalencia inválida.") from exc
+            supplier_item_code = str(raw_item.get("supplier_item_code") or "").strip()
+            product_code = str(raw_item.get("product_code") or "").strip()
+            description = str(raw_item.get("description") or "").strip()
+            accepted = _parse_boolean(raw_item.get("accepted"), "accepted")
+            reason = str(raw_item.get("reason") or "").strip()
 
             if not accepted:
                 validated_matches.append(MatchResult(
@@ -211,6 +214,12 @@ class OpenAICompatibleQuoteAdapter:
                     raw_item.get("stock_unit"),
                     units,
                 )
+                includes_igv = _parse_boolean(
+                    raw_item["includes_igv"], "includes_igv"
+                )
+                indivisible = _parse_boolean(
+                    raw_item.get("indivisible", True), "indivisible"
+                )
                 normalized = NormalizedQuoteItem(
                     supplier_code=supplier_code,
                     supplier_item_code=supplier_item_code,
@@ -219,9 +228,9 @@ class OpenAICompatibleQuoteAdapter:
                     sale_unit=str(raw_item["sale_unit"]).strip(),
                     units_per_presentation=units,
                     presentation_price=raw_item["presentation_price"],
-                    includes_igv=bool(raw_item["includes_igv"]),
+                    includes_igv=includes_igv,
                     stock_available=stock_base,
-                    indivisible=bool(raw_item.get("indivisible", True)),
+                    indivisible=indivisible,
                 )
             except QuoteValidationError:
                 raise

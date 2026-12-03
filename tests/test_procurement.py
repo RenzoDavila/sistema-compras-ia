@@ -1,6 +1,8 @@
 """Suite determinista de dominio, adaptador LLM simulado, optimización y flujo de compra."""
 import json
 from decimal import Decimal
+from email import policy
+from email.parser import BytesParser
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,7 +19,7 @@ from src.domain.models import (
     QuoteValidationError,
     decimal_from,
 )
-from src.infrastructure.file_loader import FileLoader
+from src.infrastructure.file_loader import FileLoader, SimulatedEmailNotifier
 from src.infrastructure.llm_quote_adapter import OpenAICompatibleQuoteAdapter
 
 
@@ -343,6 +345,38 @@ def test_llm_adapter_rejects_invalid_json(project_data: Path) -> None:
         adapter.interpret("A", "cotizacion", loader.load_requests())
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("accepted", "false"), ("accepted", None), ("includes_igv", "false")],
+)
+def test_llm_adapter_rejects_non_boolean_decisions(
+    project_data: Path,
+    field: str,
+    value: object,
+) -> None:
+    loader = FileLoader(project_data)
+    item: dict[str, object] = {
+        "supplier_item_code": "1",
+        "product_code": "SOL-001",
+        "description": "Hojas bond A4 75 g",
+        "accepted": True,
+        "reason": "Cumple",
+        "sale_unit": "paquete",
+        "units_per_presentation": 1,
+        "presentation_price": "17,70",
+        "includes_igv": True,
+        "stock_available": 120,
+        "stock_unit": "presentation",
+        "indivisible": True,
+    }
+    item[field] = value
+    response = json.dumps({"items": [item]})
+    adapter = OpenAICompatibleQuoteAdapter(client=_make_stub_client([response]))
+
+    with pytest.raises(QuoteValidationError):
+        adapter.interpret("B", "cotizacion", loader.load_requests())
+
+
 def test_human_approval_and_selective_export(project_data: Path, tmp_path: Path) -> None:
     loader = FileLoader(project_data, tmp_path / "output")
     workflow = ProcurementWorkflowService(loader, FakeQuoteInterpreter(), MinCostSplitStrategy())
@@ -368,6 +402,62 @@ def test_human_approval_and_selective_export(project_data: Path, tmp_path: Path)
         orders[0].approve("Otro")
     with pytest.raises(InvalidOrderTransitionError):
         orders[1].approve("Ana")
+
+
+def test_simulated_email_rejects_unresolved_orders(project_data: Path, tmp_path: Path) -> None:
+    loader = FileLoader(project_data, tmp_path / "output")
+    workflow = ProcurementWorkflowService(loader, FakeQuoteInterpreter(), MinCostSplitStrategy())
+    orders = workflow.run()
+    notifier = SimulatedEmailNotifier(tmp_path / "emails")
+    order = next(order for order in orders if order.supplier_code == "B")
+
+    with pytest.raises(InvalidOrderTransitionError):
+        notifier.send_purchase_order(order, workflow.suppliers["B"])
+
+    order.reject("Ana", "No autorizar")
+    with pytest.raises(InvalidOrderTransitionError):
+        notifier.send_purchase_order(order, workflow.suppliers["B"])
+
+
+def test_simulated_email_creates_eml_only_for_fictional_recipient(
+    project_data: Path,
+    tmp_path: Path,
+) -> None:
+    loader = FileLoader(project_data, tmp_path / "output")
+    notifier = SimulatedEmailNotifier(tmp_path / "emails")
+    workflow = ProcurementWorkflowService(
+        loader,
+        FakeQuoteInterpreter(),
+        MinCostSplitStrategy(),
+        notifier=notifier,
+    )
+    orders = workflow.run()
+    order = next(order for order in orders if order.supplier_code == "B")
+    order.approve("Ana")
+
+    supplier = workflow.suppliers["B"]
+    preview = workflow.send_purchase_order(order)
+
+    eml_path = Path(preview["path"])
+    assert eml_path.exists()
+    assert eml_path.parent == tmp_path / "emails"
+    message = BytesParser(policy=policy.default).parsebytes(eml_path.read_bytes())
+    assert preview["recipient"] == "cotizaciones@comercial-limanorte.example.com"
+    assert message["To"] == preview["recipient"]
+    assert message["Date"]
+    assert message["Subject"] == preview["subject"]
+
+    body = message.get_body(preferencelist=("plain",)).get_content()
+    assert "Total: S/ 2548.80" in body
+    assert "IGV (18%): S/ 388.80" in body
+    assert "Aprobador: Ana" in body
+    attachment = message.get_payload()[1]
+    attached_order = json.loads(attachment.get_content())
+    assert attached_order["total"] == "2548.80"
+
+    real_recipient = supplier.model_copy(update={"email": "buyer@example.org"})
+    with pytest.raises(ValueError, match=r"\.example\.com"):
+        notifier.send_purchase_order(order, real_recipient)
 
 
 def test_dp_beats_greedy_overbuy_edge_case() -> None:

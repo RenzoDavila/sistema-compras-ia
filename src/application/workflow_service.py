@@ -2,7 +2,12 @@
 from decimal import Decimal
 from typing import Optional
 
-from src.application.ports import OptimizationStrategy, QuoteInterpreterPort
+from src.application.ports import (
+    OptimizationStrategy,
+    OrderNotifierPort,
+    OrderNotificationPreview,
+    QuoteInterpreterPort,
+)
 from src.domain.models import (
     IGV_FACTOR,
     AllocationItem,
@@ -25,10 +30,12 @@ class ProcurementWorkflowService:
         loader: FileLoader,
         interpreter: QuoteInterpreterPort,
         strategy: OptimizationStrategy,
+        notifier: Optional[OrderNotifierPort] = None,
     ) -> None:
         self.loader = loader
         self.interpreter = interpreter
         self.strategy = strategy
+        self.notifier = notifier
         self.requests = loader.load_requests()
         self.suppliers = loader.load_suppliers()
         self.normalized_quotes: list[NormalizedQuoteItem] = []
@@ -73,6 +80,19 @@ class ProcurementWorkflowService:
 
     def reject_order(self, order: PurchaseOrder, approver_name: str, reason: str) -> None:
         order.reject(approver_name, reason)
+
+    def send_purchase_order(self, order: PurchaseOrder) -> OrderNotificationPreview:
+        """Despacha la vista previa de una orden aprobada al notificador inyectado."""
+        if order.status != OrderStatus.APPROVED:
+            raise InvalidOrderTransitionError(
+                "Solo se pueden enviar órdenes aprobadas."
+            )
+        if self.notifier is None:
+            raise RuntimeError("No se configuró un notificador de órdenes.")
+        supplier = self.suppliers.get(order.supplier_code)
+        if supplier is None:
+            raise ValueError(f"Proveedor desconocido: {order.supplier_code}.")
+        return self.notifier.send_purchase_order(order, supplier)
 
     def export_approved(self) -> str:
         """Exporta las órdenes aprobadas una vez que todas han sido revisadas."""

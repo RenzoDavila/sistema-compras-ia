@@ -21,7 +21,7 @@ from src.domain.models import (
     QuoteValidationError,
     money,
 )
-from src.infrastructure.file_loader import FileLoader
+from src.infrastructure.file_loader import FileLoader, SimulatedEmailNotifier
 from src.infrastructure.llm_quote_adapter import OpenAICompatibleQuoteAdapter
 
 
@@ -69,12 +69,18 @@ if st.session_state.get("loaded"):
                 settings = Settings(PROJECT_ROOT / ".env")
                 adapter = OpenAICompatibleQuoteAdapter(settings)
                 workflow = ProcurementWorkflowService(
-                    loader, adapter, MinCostSplitStrategy()
+                    loader,
+                    adapter,
+                    MinCostSplitStrategy(),
+                    notifier=SimulatedEmailNotifier(loader.output_dir),
                 )
                 workflow.run()
             st.session_state["workflow"] = workflow
             st.session_state.pop("exported_json", None)
             st.session_state.pop("exported_path", None)
+            for key in list(st.session_state.keys()):
+                if key.startswith("mail_preview_"):
+                    del st.session_state[key]
             st.success("Cotizaciones interpretadas, validadas y asignadas al menor costo.")
         except (ConfigurationError, QuoteValidationError, InsufficientStockError, ValueError) as exc:
             st.error(str(exc))
@@ -222,6 +228,23 @@ if "workflow" in st.session_state:
                     f"Orden APROBADA por {order.approver_name} el "
                     f"{order.approved_at.strftime('%Y-%m-%d %H:%M:%S') if order.approved_at else ''}."
                 )
+                preview_key = f"mail_preview_{order.supplier_code}"
+                if st.button(
+                    "Enviar OC por correo (simulado)",
+                    key=f"send_order_{order.supplier_code}",
+                ):
+                    try:
+                        st.session_state[preview_key] = workflow.send_purchase_order(order)
+                        st.success("Correo simulado generado; no se envió por SMTP.")
+                    except (InvalidOrderTransitionError, ValueError, RuntimeError) as exc:
+                        st.error(str(exc))
+                if preview_key in st.session_state:
+                    preview = st.session_state[preview_key]
+                    with st.expander("Vista previa del correo simulado"):
+                        st.write(f"**Destinatario:** {preview['recipient']}")
+                        st.write(f"**Asunto:** {preview['subject']}")
+                        st.write(f"**Archivo .eml:** `{preview['path']}`")
+                        st.text(preview["body"])
             else:
                 st.warning(
                     f"Orden RECHAZADA por {order.approver_name} "
