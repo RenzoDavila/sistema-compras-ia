@@ -83,6 +83,7 @@ class OpenAICompatibleQuoteAdapter:
             api_key=self.settings.llm_api_key,
             base_url=self.settings.llm_base_url,
             timeout=self.settings.llm_timeout,
+            max_retries=4,
         )
 
     def interpret(
@@ -181,7 +182,7 @@ class OpenAICompatibleQuoteAdapter:
                 validated_matches.append(MatchResult(
                     supplier_code=supplier_code,
                     supplier_item_code=supplier_item_code,
-                    product_code=product_code or supplier_item_code or "NO_APLICA",
+                    product_code=product_code or "NO_APLICA",
                     description=description,
                     accepted=False,
                     reason=reason or "Descartado por el agente por incumplimiento técnico.",
@@ -192,7 +193,7 @@ class OpenAICompatibleQuoteAdapter:
                 validated_matches.append(MatchResult(
                     supplier_code=supplier_code,
                     supplier_item_code=supplier_item_code,
-                    product_code=product_code or supplier_item_code or "NO_APLICA",
+                    product_code=product_code or "NO_APLICA",
                     description=description,
                     accepted=False,
                     reason="Código de producto inexistente en la solicitud.",
